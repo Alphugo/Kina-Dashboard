@@ -21,7 +21,16 @@ CREATE TABLE IF NOT EXISTS bookings (
     room_type VARCHAR(50) NOT NULL,
     check_in DATE NOT NULL,
     check_out DATE NOT NULL,
+    booking_time VARCHAR(50),
     status VARCHAR(50) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'confirmed', 'cancelled')),
+    guest_count INTEGER DEFAULT 1,
+    extra_guest_charge DECIMAL(10, 2) DEFAULT 0,
+    adults INTEGER DEFAULT 0,
+    kids INTEGER DEFAULT 0,
+    visit_time VARCHAR(20) CHECK (visit_time IN ('morning', 'night')),
+    cottage VARCHAR(50) CHECK (cottage IN ('tropahan', 'barkads', 'family')),
+    entrance_fee DECIMAL(10, 2) DEFAULT 0,
+    cottage_fee DECIMAL(10, 2) DEFAULT 0,
     created_by UUID REFERENCES users(id),
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
@@ -34,6 +43,11 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     user_role VARCHAR(50),
     action VARCHAR(255) NOT NULL,
     details TEXT,
+    table_name VARCHAR(100),
+    new_values JSONB,
+    ip_address VARCHAR(45),
+    user_agent TEXT,
+    record_id UUID,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -53,9 +67,21 @@ CREATE TABLE IF NOT EXISTS rooms (
     room_number VARCHAR(50) NOT NULL,
     room_type VARCHAR(50) NOT NULL,
     status VARCHAR(50) NOT NULL DEFAULT 'available' CHECK (status IN ('available', 'occupied', 'maintenance')),
+    price DECIMAL(10, 2),
+    description TEXT,
     is_active BOOLEAN DEFAULT true,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Password Reset OTPs Table (for forgot password feature)
+CREATE TABLE IF NOT EXISTS password_reset_otps (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    email VARCHAR(255) NOT NULL,
+    otp VARCHAR(6) NOT NULL,
+    expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    used BOOLEAN DEFAULT false,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
 -- Indexes for better performance
@@ -66,6 +92,8 @@ CREATE INDEX IF NOT EXISTS idx_bookings_dates ON bookings(check_in, check_out);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_user_id ON audit_logs(user_id);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_email_logs_status ON email_logs(status);
+CREATE INDEX IF NOT EXISTS idx_otps_email ON password_reset_otps(email);
+CREATE INDEX IF NOT EXISTS idx_otps_expires ON password_reset_otps(expires_at);
 
 -- Initial Admin User (password: admin123)
 -- INSERT INTO users (email, password, full_name, role) 
@@ -87,6 +115,7 @@ ALTER TABLE bookings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE audit_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE email_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE rooms ENABLE ROW LEVEL SECURITY;
+ALTER TABLE password_reset_otps DISABLE ROW LEVEL SECURITY;
 
 -- Policy: Users can only see their own data or all data if admin
 CREATE POLICY "Users can view their own data" ON users

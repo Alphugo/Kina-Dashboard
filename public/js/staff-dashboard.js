@@ -116,7 +116,7 @@ async function checkAuth() {
         }
         
         // Display user info
-        document.getElementById('userInfo').textContent = `${data.user.full_name} (Staff)`;
+        document.getElementById('userInfo').textContent = `${data.user.full_name}`;
     } catch (error) {
         console.error('Auth check error:', error);
         window.location.href = '/login.html';

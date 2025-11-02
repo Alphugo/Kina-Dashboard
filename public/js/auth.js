@@ -55,13 +55,27 @@ document.getElementById('loginForm')?.addEventListener('submit', async (e) => {
             headers: {
                 'Content-Type': 'application/json'
             },
+            credentials: 'include', // Important for session cookies
             body: JSON.stringify({ email, password, userType })
         });
         
         const data = await response.json();
         
         if (!response.ok) {
-            errorDiv.textContent = data.error || 'Login failed';
+            // Show specific error message
+            let errorMsg = data.error || 'Login failed';
+            
+            // Provide more helpful error messages
+            if (response.status === 401) {
+                errorMsg = 'Invalid email or password. Please check your credentials.';
+            } else if (response.status === 403) {
+                errorMsg = data.error || 'Account is deactivated or role mismatch.';
+            } else if (response.status === 400) {
+                errorMsg = data.error || 'Please fill in all required fields.';
+            }
+            
+            errorDiv.textContent = errorMsg;
+            errorDiv.style.display = 'block';
             return;
         }
         
@@ -76,7 +90,8 @@ document.getElementById('loginForm')?.addEventListener('submit', async (e) => {
         }
     } catch (error) {
         console.error('Login error:', error);
-        errorDiv.textContent = 'An error occurred. Please try again.';
+        errorDiv.textContent = 'Network error. Please check your connection and try again.';
+        errorDiv.style.display = 'block';
     }
 });
 
@@ -101,8 +116,16 @@ function togglePassword(inputId) {
 
 // Check if user is already logged in
 window.addEventListener('load', () => {
-    fetch('/api/me')
-        .then(res => res.json())
+    fetch('/api/me', {
+        credentials: 'include' // Important for session cookies
+    })
+        .then(res => {
+            if (res.ok) {
+                return res.json();
+            }
+            // 401 is expected if not logged in, ignore it
+            return { user: null };
+        })
         .then(data => {
             if (data.user) {
                 // Redirect to appropriate dashboard
@@ -114,6 +137,6 @@ window.addEventListener('load', () => {
             }
         })
         .catch(() => {
-            // User not logged in, stay on login page
+            // User not logged in, stay on login page - this is normal
         });
 });

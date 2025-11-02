@@ -115,7 +115,9 @@ function showLogoutConfirmation() {
 // Check authentication
 async function checkAuth() {
     try {
-        const response = await fetch('/api/me');
+        const response = await fetch('/api/me', {
+            credentials: 'include'
+        });
         const data = await response.json();
         
         if (!data.user) {
@@ -130,7 +132,7 @@ async function checkAuth() {
         }
         
         // Display user info
-        document.getElementById('userInfo').textContent = `${data.user.full_name} (Admin)`;
+        document.getElementById('userInfo').textContent = `${data.user.full_name}`;
     } catch (error) {
         console.error('Auth check error:', error);
         window.location.href = '/login.html';
@@ -152,7 +154,7 @@ function setupEventListeners() {
         const confirmed = await showLogoutConfirmation();
         if (confirmed) {
             try {
-                await fetch('/api/logout', { method: 'POST' });
+                await fetch('/api/logout', { method: 'POST', credentials: 'include' });
                 window.location.href = '/login.html';
             } catch (error) {
                 console.error('Logout error:', error);
@@ -274,8 +276,8 @@ function switchView(viewName) {
 async function loadDashboardData() {
     try {
         const [statsRes, bookingsRes] = await Promise.all([
-            fetch('/api/dashboard/stats'),
-            fetch('/api/bookings')
+            fetch('/api/dashboard/stats', { credentials: 'include' }),
+            fetch('/api/bookings', { credentials: 'include' })
         ]);
         
         stats = await statsRes.json();
@@ -352,11 +354,11 @@ function renderBookings(filteredBookings = bookings) {
                 <td><span class="status-badge status-${booking.status}">${booking.status}</span></td>
                 <td>
                     <button class="btn btn-small btn-secondary" onclick="viewBooking('${booking.id}')">View</button>
-                    <button class="btn btn-small btn-success" onclick="approveBooking('${booking.id}')">Approve</button>
-                    <button class="btn  btn-warning" onclick="editBooking('${booking.id}')" title="Edit Booking">
-                        <span style="font-size: 14px;">✏️</span> Edit
+                    <button class="btn btn-small btn-warning" onclick="editBooking('${booking.id}')" title="Edit Booking">
+                        <span style="font-size: 14px;"></span> Edit
                     </button>
-                    <button class="btn  btn-danger" onclick="deleteBooking('${booking.id}')">Delete</button>
+                    <button class="btn btn-small btn-success" onclick="approveBooking('${booking.id}')">Approve</button>
+                    <button class="btn btn-small btn-danger" onclick="deleteBooking('${booking.id}')">Delete</button>
                 </td>
             </tr>
         `;
@@ -373,8 +375,8 @@ function filterBookings(status) {
     }
 }
 
-// Update available rooms based on selected dates
-function updateAvailableRooms() {
+// Update available rooms based on selected dates - fetch from API
+async function updateAvailableRooms() {
     const checkInInput = document.getElementById('checkInInput');
     const checkOutInput = document.getElementById('checkOutInput');
     const roomTypeSelect = document.getElementById('roomTypeSelect');
@@ -385,61 +387,76 @@ function updateAvailableRooms() {
     const checkOut = checkOutInput.value;
     
     if (!checkIn || !checkOut) {
+        // Reset to default if dates not selected
+        roomTypeSelect.innerHTML = `
+            <option value="">Select Room Type</option>
+            <option value="standard">Standard</option>
+            <option value="deluxe">Deluxe</option>
+            <option value="suite">Suite</option>
+        `;
         return;
     }
     
-    // Get confirmed bookings that overlap with the selected dates
-    const conflictingBookings = bookings.filter(b => {
-        if (b.status !== 'confirmed') return false;
+    try {
+        // Fetch availability from API
+        const response = await fetch(`/api/rooms/availability?check_in=${checkIn}&check_out=${checkOut}`, {
+            credentials: 'include'
+        });
+        if (!response.ok) throw new Error('Failed to fetch availability');
         
-        const bookingCheckIn = new Date(b.check_in);
-        const bookingCheckOut = new Date(b.check_out);
-        const selectedCheckIn = new Date(checkIn);
-        const selectedCheckOut = new Date(checkOut);
+        const data = await response.json();
+        const availability = data.availability || {};
         
-        // Check for overlap: booking overlaps if new check_in < existing check_out AND new check_out > existing check_in
-        return bookingCheckIn < selectedCheckOut && bookingCheckOut > selectedCheckIn;
-    });
-    
-    // Count occupied rooms by type
-    const occupiedRooms = {};
-    conflictingBookings.forEach(booking => {
-        const roomType = booking.room_type;
-        occupiedRooms[roomType] = (occupiedRooms[roomType] || 0) + 1;
-    });
-    
-    // Total rooms available by type (only Standard rooms exist)
-    const totalRooms = {
-        'standard': 4
-    };
-    
-    // Populate room select with availability info
-    const availableRooms = [];
-    
-    // Standard rooms
-    const standardOccupied = occupiedRooms['standard'] || 0;
-    const standardAvailable = totalRooms['standard'] - standardOccupied;
-    
-    if (standardAvailable > 0) {
-        availableRooms.push(`<option value="standard">Standard (${standardAvailable} available)</option>`);
-    } else {
-        availableRooms.push(`<option value="standard" disabled>Standard (Fully Booked)</option>`);
-    }
-    
-    // Update select
-    const currentValue = roomTypeSelect.value;
-    roomTypeSelect.innerHTML = '<option value="">Select Room Type</option>' + availableRooms.join('');
-    
-    // Restore previous selection if still available
-    if (currentValue && roomTypeSelect.querySelector(`option[value="${currentValue}"]`)) {
-        roomTypeSelect.value = currentValue;
+        // Get all room types dynamically from availability data
+        const roomTypes = Object.keys(availability).sort();
+        const roomTypeLabels = {};
+        roomTypes.forEach(type => {
+            // Capitalize first letter of each word
+            roomTypeLabels[type] = type.split(' ').map(word => 
+                word.charAt(0).toUpperCase() + word.slice(1)
+            ).join(' ');
+        });
+        
+        // Build options with availability info
+        const availableRooms = [];
+        roomTypes.forEach(type => {
+            const avail = availability[type] || { total: 0, occupied: 0, available: 0 };
+            const label = roomTypeLabels[type] || type.charAt(0).toUpperCase() + type.slice(1);
+            
+            if (avail.available > 0) {
+                availableRooms.push(`<option value="${type}">${label} (${avail.available} of ${avail.total} available)</option>`);
+            } else if (avail.total > 0) {
+                availableRooms.push(`<option value="${type}" disabled>${label} (Fully Booked - ${avail.total} rooms)</option>`);
+            } else {
+                // Only show room types that exist in the database
+                // Skip types with 0 total (they don't exist)
+            }
+        });
+        
+        // Update select
+        const currentValue = roomTypeSelect.value;
+        roomTypeSelect.innerHTML = '<option value="">Select Room Type</option>' + availableRooms.join('');
+        
+        // Restore previous selection if still available
+        if (currentValue && roomTypeSelect.querySelector(`option[value="${currentValue}"]:not([disabled])`)) {
+            roomTypeSelect.value = currentValue;
+        }
+    } catch (error) {
+        console.error('Error updating available rooms:', error);
+        // Fallback: show Standard (since that's the only room type)
+        roomTypeSelect.innerHTML = `
+            <option value="">Select Room Type</option>
+            <option value="standard">Standard</option>
+        `;
     }
 }
 
 // Edit booking
 async function editBooking(bookingId) {
     try {
-        const response = await fetch(`/api/bookings/${bookingId}`);
+        const response = await fetch(`/api/bookings/${bookingId}`, {
+            credentials: 'include'
+        });
         if (!response.ok) {
             alert('Failed to load booking details');
             return;
@@ -539,6 +556,7 @@ async function handleAddBooking(e) {
         const response = await fetch(url, {
             method: method,
             headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
             body: JSON.stringify(bookingData)
         });
         
@@ -575,6 +593,7 @@ async function approveBooking(bookingId) {
         const response = await fetch(`/api/bookings/${bookingId}`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
             body: JSON.stringify({ status: 'confirmed' })
         });
         
@@ -592,7 +611,8 @@ async function deleteBooking(bookingId) {
     
     try {
         const response = await fetch(`/api/bookings/${bookingId}`, {
-            method: 'DELETE'
+            method: 'DELETE',
+            credentials: 'include'
         });
         
         if (response.ok) {
@@ -656,72 +676,26 @@ function viewBooking(bookingId) {
     document.getElementById('bookingDetailsModal').style.display = 'block';
 }
 
-// Render rooms
+// Render rooms - static room management view
 function renderRooms() {
-    // Get confirmed bookings to check room availability
-    const confirmedBookings = bookings.filter(b => b.status === 'confirmed');
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    
-    // 4 Standard rooms only
-    const rooms = [
-        { id: 'std-1', name: 'Standard Room 1', available: true },
-        { id: 'std-2', name: 'Standard Room 2', available: true },
-        { id: 'std-3', name: 'Standard Room 3', available: true },
-        { id: 'std-4', name: 'Standard Room 4', available: true }
-    ];
-    
-    // Count how many standard rooms are occupied today
-    let occupiedCount = 0;
-    confirmedBookings.forEach(booking => {
-        if (booking.room_type === 'standard') {
-            const checkIn = new Date(booking.check_in);
-            const checkOut = new Date(booking.check_out);
-            checkIn.setHours(0, 0, 0, 0);
-            checkOut.setHours(0, 0, 0, 0);
-            
-            // Check if today falls within the booking dates
-            if (today >= checkIn && today < checkOut) {
-                occupiedCount++;
-            }
-        }
-    });
-    
-    // Mark first N rooms as occupied based on occupiedCount
-    for (let i = 0; i < Math.min(occupiedCount, rooms.length); i++) {
-        rooms[i].available = false;
-    }
-    
     const container = document.getElementById('standard-rooms');
-    if (container) {
-        container.innerHTML = rooms.map(room => `
-            <div class="room-item ${room.available ? 'available' : 'occupied'}">
-                <img src="/assets/room.JPG" alt="${room.name}" class="room-image">
-                <div class="room-info-wrapper">
-                    <div class="room-info">
-                        <strong>${room.name}</strong>
-                        <span>${room.available ? 'Available' : 'Occupied'}</span>
-                    </div>
-                    <div class="room-status-indicator ${room.available ? 'available' : 'occupied'}"></div>
-                </div>
-                <div class="room-amenities">
-                    <div class="amenity-item">
-                        <span class="amenity-icon">🛏️</span>
-                        <span>2 Beds</span>
-                    </div>
-                    <div class="amenity-item">
-                        <span class="amenity-icon">👥</span>
-                        <span>4 Capacity</span>
-                    </div>
-                    <div class="amenity-item">
-                        <span class="amenity-icon">🚿</span>
-                        <span>1 Restroom</span>
-                    </div>
-                </div>
-                <div class="room-price">₱650 per night</div>
+    if (!container) return;
+    
+    // Show a simple message for room management
+    container.innerHTML = `
+        <div style="text-align: center; padding: 40px;">
+            <h3 style="color: #333; margin-bottom: 15px;">Room Management</h3>
+            <p style="color: #666; margin-bottom: 20px;">
+                Room management features are coming soon. 
+                You can manage bookings through the Bookings section.
+            </p>
+            <div style="background: #f8f9fa; padding: 20px; border-radius: 8px; max-width: 500px; margin: 0 auto;">
+                <p style="font-size: 14px; color: #333; margin: 0;">
+                    📋 Use the Bookings view to manage reservations and view room availability.
+                </p>
             </div>
-        `).join('');
-    }
+        </div>
+    `;
 }
 
 // Load staff data
@@ -732,7 +706,7 @@ async function loadStaff() {
     tbody.innerHTML = '<tr><td colspan="6" style="text-align: center;">Loading staff...</td></tr>';
     
     try {
-        const response = await fetch('/api/users');
+        const response = await fetch('/api/users', { credentials: 'include' });
         const data = await response.json();
         const users = data.users || [];
         
@@ -744,7 +718,7 @@ async function loadStaff() {
         // Get current user ID to prevent self-deletion
         let currentUserId = null;
         try {
-            const userResponse = await fetch('/api/me');
+            const userResponse = await fetch('/api/me', { credentials: 'include' });
             const userData = await userResponse.json();
             if (userData.user) currentUserId = userData.user.id;
         } catch (e) {}
@@ -785,7 +759,7 @@ async function loadAuditLogs() {
     tbody.innerHTML = '<tr><td colspan="5" style="text-align: center;">Loading audit logs...</td></tr>';
     
     try {
-        const response = await fetch('/api/audit-logs');
+        const response = await fetch('/api/audit-logs', { credentials: 'include' });
         
         if (!response.ok) {
             const errorData = await response.json();
@@ -905,6 +879,7 @@ async function handleAddAccount(e) {
         const response = await fetch('/api/users/create', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
             body: JSON.stringify(accountData)
         });
         
@@ -935,7 +910,8 @@ async function deleteAccount(userId, userName) {
     
     try {
         const response = await fetch(`/api/users/${userId}`, {
-            method: 'DELETE'
+            method: 'DELETE',
+            credentials: 'include'
         });
         
         if (!response.ok) {

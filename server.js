@@ -6,6 +6,8 @@ const { createClient } = require('@supabase/supabase-js');
 const nodemailer = require('nodemailer');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
+const { parse } = require('json2csv');
+const { Paymongo } = require('paymongo');
 require('dotenv').config();
 
 const app = express();
@@ -17,8 +19,39 @@ const supabaseUrl = process.env.SUPABASE_URL;
 const supabaseKey = process.env.SUPABASE_KEY;
 const supabase = createClient(supabaseUrl, supabaseKey);
 
+// Initialize PayMongo client (if API key is provided)
+let paymongo = null;
+if (process.env.PAYMONGO_SECRET_KEY) {
+  try {
+    paymongo = new Paymongo(process.env.PAYMONGO_SECRET_KEY);
+    console.log('PayMongo initialized successfully');
+  } catch (error) {
+    console.error('PayMongo initialization error:', error);
+  }
+}
+
+// HTTPS Enforcement (Production only)
+if (process.env.NODE_ENV === 'production') {
+  app.use((req, res, next) => {
+    // Check if request is secure (HTTPS) or forwarded from HTTPS proxy
+    if (req.header('x-forwarded-proto') !== 'https') {
+      return res.redirect(`https://${req.header('host')}${req.url}`);
+    }
+    next();
+  });
+}
+
 // Middleware
-app.use(cors());
+// Configure CORS based on environment
+const corsOptions = {
+  origin: process.env.NODE_ENV === 'production' 
+    ? process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : '*'
+    : '*', // Allow all origins in development
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With']
+};
+app.use(cors(corsOptions));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(express.static('public'));
@@ -247,12 +280,17 @@ app.post('/api/login', async (req, res) => {
   try {
     const { email, password, userType } = req.body;
     
+    // Log login attempt (for debugging - remove sensitive data in production)
+    console.log('Login attempt:', { email, userType, hasPassword: !!password });
+    
     if (!email || !password || !userType) {
+      console.log('Login failed: Missing required fields');
       return res.status(400).json({ error: 'Email, password, and user type required' });
     }
     
     // Validate user type
     if (userType !== 'admin' && userType !== 'staff') {
+      console.log('Login failed: Invalid user type');
       return res.status(400).json({ error: 'Invalid user type' });
     }
     
@@ -263,7 +301,12 @@ app.post('/api/login', async (req, res) => {
       .eq('email', email)
       .single();
     
+    if (error) {
+      console.error('Database error during login:', error);
+    }
+    
     if (error || !user) {
+      console.log('Login failed: User not found');
       return res.status(401).json({ error: 'Invalid credentials' });
     }
     
@@ -343,6 +386,35 @@ app.post('/api/logout', requireAuth, async (req, res) => {
 // Get current user
 app.get('/api/me', requireAuth, (req, res) => {
   res.json({ user: req.session.user });
+});
+
+// Health check endpoint
+app.get('/api/health', async (req, res) => {
+  try {
+    // Test Supabase connection with a simple query
+    const { count, error } = await supabase.from('users').select('*', { count: 'exact', head: true });
+    if (error) {
+      console.error('Supabase health check error:', error);
+      return res.status(503).json({ 
+        status: 'error', 
+        database: 'disconnected',
+        error: error.message 
+      });
+    }
+    res.json({ 
+      status: 'healthy', 
+      database: 'connected',
+      server: 'running',
+      users: count || 0
+    });
+  } catch (error) {
+    console.error('Health check error:', error);
+    res.status(503).json({ 
+      status: 'error', 
+      database: 'error',
+      error: error.message 
+    });
+  }
 });
 
 // ==================== BOOKINGS ROUTES ====================
@@ -994,6 +1066,262 @@ app.delete('/api/users/:id', requireAuth, requireRole(['admin']), async (req, re
   }
 });
 
+// ==================== ROOMS ROUTES ====================
+
+// Get all rooms with availability (based on bookings)
+app.get('/api/rooms', requireAuth, async (req, res) => {
+  try {
+    const { check_in, check_out } = req.query;
+    
+    // Get all rooms from database
+    const { data: rooms, error: roomsError } = await supabase
+      .from('rooms')
+      .select('*');
+    
+    if (roomsError) {
+      console.error('Rooms fetch error:', roomsError);
+      throw roomsError;
+    }
+    
+    // Get all room types (this table might not exist yet)
+    const { data: allRoomTypes, error: roomTypesError } = await supabase
+      .from('room_types')
+      .select('*')
+      .eq('is_active', true);
+    
+    // Check if room_types exists, if not use legacy schema
+    const useLegacySchema = !!roomTypesError;
+    
+    // Handle legacy vs new schema
+    let roomsToProcess;
+    if (useLegacySchema) {
+      // Legacy: rooms table has room_type as string, no room_types table
+      roomsToProcess = (rooms || []).map(room => ({
+        ...room,
+        room_types: null,
+        room_type_name: room.room_type || 'unknown'
+      }));
+    } else {
+      // New: rooms has room_type_id that references room_types table
+      const roomTypesMap = {};
+      (allRoomTypes || []).forEach(rt => {
+        roomTypesMap[rt.id] = rt;
+      });
+      
+      roomsToProcess = (rooms || []).map(room => ({
+        ...room,
+        room_types: room.room_type_id ? roomTypesMap[room.room_type_id] : null
+      }));
+    }
+    
+    // Get bookings that overlap with the date range (if provided)
+    let occupiedRooms = new Set();
+    const { data: bookings } = await supabase
+      .from('bookings')
+      .select('room_type')
+      .in('status', ['confirmed', 'pending'])
+      .lt('check_in', check_out || '2099-12-31')
+      .gte('check_out', check_in || '2000-01-01');
+    
+    // Count occupied rooms by name
+    const occupiedByName = {};
+    (bookings || []).forEach(booking => {
+      const roomTypeName = (booking.room_type || '').toLowerCase();
+      occupiedByName[roomTypeName] = (occupiedByName[roomTypeName] || 0) + 1;
+    });
+    
+    // Mark rooms as occupied
+    roomsToProcess.forEach((room) => {
+      const typeName = (room.room_type_name || room.room_type || 'unknown').toLowerCase();
+      const sameTypeRooms = roomsToProcess.filter(r => {
+        const rTypeName = (r.room_type_name || r.room_type || 'unknown').toLowerCase();
+        return rTypeName === typeName;
+      });
+      const roomIndex = sameTypeRooms.findIndex(r => r.id === room.id);
+      
+      if (occupiedByName[typeName] && roomIndex < occupiedByName[typeName]) {
+        occupiedRooms.add(room.id);
+      }
+    });
+    
+    // Add availability status and flatten data
+    const roomsWithAvailability = roomsToProcess.map(room => ({
+      id: room.id,
+      room_number: room.room_number,
+      room_type_id: room.room_type_id,
+      room_type: room.room_types ? room.room_types.name : (room.room_type_name || room.room_type || 'unknown'),
+      room_type_name: room.room_types ? room.room_types.name : (room.room_type_name || room.room_type || 'unknown'),
+      floor: room.floor,
+      status: room.status,
+      maintenance_notes: room.maintenance_notes,
+      last_cleaned: room.last_cleaned,
+      price: room.room_types ? room.room_types.base_price : (room.price || 0),
+      base_price: room.room_types ? room.room_types.base_price : (room.price || 0),
+      description: room.room_types ? room.room_types.description : room.description,
+      max_occupancy: room.room_types ? room.room_types.max_occupancy : null,
+      amenities: room.room_types ? room.room_types.amenities : null,
+      images: room.room_types ? room.room_types.images : null,
+      is_available: !occupiedRooms.has(room.id) && (room.status === 'available' || room.is_active),
+      created_at: room.created_at,
+      updated_at: room.updated_at
+    }));
+    
+    res.json({ rooms: roomsWithAvailability });
+  } catch (error) {
+    console.error('Get rooms error:', error);
+    res.status(500).json({ error: 'Failed to fetch rooms' });
+  }
+});
+
+// Get room availability count by type (for booking form)
+app.get('/api/rooms/availability', requireAuth, async (req, res) => {
+  try {
+    const { check_in, check_out } = req.query;
+    
+    if (!check_in || !check_out) {
+      return res.status(400).json({ error: 'check_in and check_out dates are required' });
+    }
+    
+    // Get all rooms
+    const { data: rooms } = await supabase
+      .from('rooms')
+      .select('*');
+    
+    // Check if room_types exists
+    const { data: roomTypes, error: roomTypesError } = await supabase
+      .from('room_types')
+      .select('id, name')
+      .eq('is_active', true);
+    
+    const useLegacySchema = !!roomTypesError;
+    
+    // Count total rooms by name
+    const totalByName = {};
+    (rooms || []).forEach(room => {
+      let typeName;
+      if (useLegacySchema) {
+        typeName = (room.room_type || '').toLowerCase();
+      } else if (room.room_type_id && roomTypes) {
+        const rt = roomTypes.find(r => r.id === room.room_type_id);
+        typeName = rt ? rt.name.toLowerCase() : '';
+      }
+      if (typeName) {
+        totalByName[typeName] = (totalByName[typeName] || 0) + 1;
+      }
+    });
+    
+    // Get conflicting bookings
+    const { data: bookings } = await supabase
+      .from('bookings')
+      .select('room_type')
+      .in('status', ['confirmed', 'pending'])
+      .lt('check_in', check_out)
+      .gte('check_out', check_in);
+    
+    // Count occupied by name
+    const occupiedByName = {};
+    (bookings || []).forEach(booking => {
+      const typeName = (booking.room_type || '').toLowerCase();
+      if (typeName) {
+        occupiedByName[typeName] = (occupiedByName[typeName] || 0) + 1;
+      }
+    });
+    
+    // Calculate available by name
+    const availability = {};
+    Object.keys(totalByName).forEach(typeName => {
+      const total = totalByName[typeName] || 0;
+      const occupied = occupiedByName[typeName] || 0;
+      availability[typeName] = {
+        total,
+        occupied,
+        available: Math.max(0, total - occupied)
+      };
+    });
+    
+    // Also include room types that might not have rooms
+    if (!useLegacySchema && roomTypes) {
+      (roomTypes || []).forEach(rt => {
+        if (rt.name) {
+          const typeName = rt.name.toLowerCase();
+          if (!availability[typeName]) {
+            availability[typeName] = {
+              total: 0,
+              occupied: occupiedByName[typeName] || 0,
+              available: 0
+            };
+          }
+        }
+      });
+    }
+    
+    res.json({ availability });
+  } catch (error) {
+    console.error('Get room availability error:', error);
+    res.status(500).json({ error: 'Failed to fetch room availability' });
+  }
+});
+
+// ==================== EXPORT ROUTES ====================
+
+// Export audit logs as CSV (Admin only)
+app.get('/api/audit-logs/export', requireAuth, requireRole(['admin']), async (req, res) => {
+  try {
+    const { data: logs, error } = await supabase
+      .from('audit_logs')
+      .select('*')
+      .order('created_at', { ascending: false });
+    
+    if (error) throw error;
+    
+    // Flatten nested objects for CSV
+    const flattenedLogs = (logs || []).map(log => ({
+      id: log.id,
+      user_id: log.user_id,
+      user_role: log.user_role,
+      action: log.action,
+      details: log.details,
+      table_name: log.table_name,
+      ip_address: log.ip_address,
+      created_at: log.created_at
+    }));
+    
+    const csv = parse(flattenedLogs, {
+      fields: ['id', 'user_id', 'user_role', 'action', 'details', 'table_name', 'ip_address', 'created_at']
+    });
+    
+    res.header('Content-Type', 'text/csv');
+    res.attachment('audit-logs.csv');
+    res.send(csv);
+  } catch (error) {
+    console.error('Export audit logs error:', error);
+    res.status(500).json({ error: 'Failed to export audit logs' });
+  }
+});
+
+// Export bookings as CSV (Admin only)
+app.get('/api/bookings/export', requireAuth, requireRole(['admin']), async (req, res) => {
+  try {
+    const { data: bookings, error } = await supabase
+      .from('bookings')
+      .select('*')
+      .order('created_at', { ascending: false });
+    
+    if (error) throw error;
+    
+    const csv = parse(bookings || [], {
+      fields: ['id', 'guest_name', 'guest_email', 'guest_phone', 'room_type', 'check_in', 'check_out', 'status', 'guest_count', 'adults', 'kids', 'visit_time', 'cottage', 'entrance_fee', 'cottage_fee', 'extra_guest_charge', 'created_at']
+    });
+    
+    res.header('Content-Type', 'text/csv');
+    res.attachment('bookings.csv');
+    res.send(csv);
+  } catch (error) {
+    console.error('Export bookings error:', error);
+    res.status(500).json({ error: 'Failed to export bookings' });
+  }
+});
+
 // ==================== AUDIT LOGS ROUTES ====================
 
 // Get audit logs (Admin only)
@@ -1229,23 +1557,31 @@ app.post('/api/reset-password', async (req, res) => {
   }
 });
 
-// Payment selection page (guest-facing)
+// Payment page with PayMongo integration (guest-facing)
 app.get('/pay/:id', async (req, res) => {
   try {
     const bookingId = req.params.id;
     const token = req.query.t;
+    
+    // Verify booking and token
     const { data: booking } = await supabase
       .from('bookings')
       .select('*')
       .eq('id', bookingId)
       .single();
+    
     if (!booking || !verifyPaymentToken(bookingId, booking.guest_email, token)) {
       return res.status(400).send('<h2>Invalid or expired payment link.</h2>');
     }
 
-    const baseUrl = process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`;
-    const amount = ((booking.entrance_fee || 0) + (booking.cottage_fee || 0) + (booking.extra_guest_charge || 0)).toFixed(2);
-    res.send(`
+    const totalCost = ((booking.entrance_fee || 0) + (booking.cottage_fee || 0) + (booking.extra_guest_charge || 0));
+    
+    // Check if PayMongo is configured
+    if (!paymongo || !process.env.PAYMONGO_PUBLIC_KEY) {
+      // Fallback to demo mode if PayMongo not configured
+      const baseUrl = process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`;
+      const amount = totalCost.toFixed(2);
+      return res.send(`
 <!DOCTYPE html>
 <html>
   <head>
@@ -1264,6 +1600,7 @@ app.get('/pay/:id', async (req, res) => {
       .submit { display: inline-block; padding: 12px 18px; background: #27ae60; color: #fff; border-radius: 8px; font-weight: 700; border: none; cursor: pointer; }
       .submit:hover { background: #1f8a4d; }
       .small { color: #777; font-size: 12px; margin-top: 10px; }
+      .warning { background: #fff3cd; border: 1px solid #ffc107; padding: 12px; border-radius: 8px; margin: 12px 0; color: #856404; }
     </style>
   </head>
   <body>
@@ -1271,6 +1608,7 @@ app.get('/pay/:id', async (req, res) => {
       <h1>Kina Resort Payment</h1>
       <p class="muted">Booking for ${booking.guest_name} • ${new Date(booking.check_in).toLocaleDateString()} - ${new Date(booking.check_out).toLocaleDateString()}</p>
       <div class="amount">Amount Due: ₱${amount}</div>
+      <div class="warning">⚠️ PayMongo not configured. Using demo mode.</div>
       <form method="POST" action="${baseUrl}/api/payments/confirm">
         <input type="hidden" name="booking_id" value="${bookingId}" />
         <input type="hidden" name="token" value="${token}" />
@@ -1280,19 +1618,265 @@ app.get('/pay/:id', async (req, res) => {
           <label class="option"><input type="radio" name="method" value="cashier" /> Pay at Counter/Cashier</label>
         </div>
         <button type="submit" class="submit">Confirm Payment</button>
-        <div class="small">Note: This demo flow records your choice and sends a receipt email.</div>
+        <div class="small">Note: Configure PayMongo API keys in .env to enable real payments.</div>
       </form>
     </div>
   </body>
   </html>
-    `);
+      `);
+    }
+    
+    // Convert PHP to centavos (PayMongo uses smallest currency unit)
+    const amountInCents = Math.round(totalCost * 100);
+    const baseUrl = process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`;
+    
+    try {
+      // Create payment intent with PayMongo
+      const paymentIntent = await paymongo.paymentIntents.create({
+        amount: amountInCents,
+        currency: 'PHP',
+        description: `Booking payment for ${booking.guest_name} - ${booking.check_in} to ${booking.check_out}`,
+        metadata: {
+          booking_id: bookingId,
+          guest_email: booking.guest_email,
+          guest_name: booking.guest_name
+        }
+      });
+
+      // Store payment intent ID in booking (only if payment_status column exists)
+      try {
+        await supabase
+          .from('bookings')
+          .update({ 
+            payment_status: 'pending',
+            payment_transaction_id: paymentIntent.id,
+            payment_gateway: 'paymongo'
+          })
+          .eq('id', bookingId);
+      } catch (dbError) {
+        // Ignore if columns don't exist yet (migration not run)
+        console.log('Payment fields may not exist yet. Run migration-add-payment-fields.sql');
+      }
+
+      // Render payment page with PayMongo checkout
+      res.send(`
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pay for Booking - Kina Resort</title>
+    <script src="https://js.paymongo.com/v1"></script>
+    <style>
+      body { font-family: Arial, sans-serif; background: #f5f7fb; padding: 20px; color: #333; }
+      .card { max-width: 520px; margin: 0 auto; background: #fff; border-radius: 10px; box-shadow: 0 10px 25px rgba(0,0,0,0.08); padding: 24px; }
+      h1 { margin: 0 0 8px 0; font-size: 22px; }
+      .muted { color: #666; margin-top: 0; }
+      .amount { background: #4e8fff; color: #fff; padding: 12px 16px; border-radius: 8px; font-weight: 700; display: inline-block; margin: 12px 0 18px; }
+      .payment-container { margin: 20px 0; }
+      .paymongo-element { padding: 12px; border: 1px solid #e5e7eb; border-radius: 8px; margin: 10px 0; }
+      .submit { display: inline-block; padding: 12px 18px; background: #27ae60; color: #fff; border-radius: 8px; font-weight: 700; border: none; cursor: pointer; width: 100%; margin-top: 10px; }
+      .submit:hover { background: #1f8a4d; }
+      .submit:disabled { background: #ccc; cursor: not-allowed; }
+      .error { color: #e74c3c; margin-top: 10px; }
+      .success { color: #27ae60; margin-top: 10px; }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>🏖️ Kina Resort Payment</h1>
+      <p class="muted">Booking for ${booking.guest_name} • ${new Date(booking.check_in).toLocaleDateString()} - ${new Date(booking.check_out).toLocaleDateString()}</p>
+      <div class="amount">Amount Due: ₱${totalCost.toFixed(2)}</div>
+      
+      <form id="payment-form">
+        <input type="hidden" name="booking_id" value="${bookingId}" />
+        <input type="hidden" name="token" value="${token}" />
+        <input type="hidden" name="payment_intent_id" value="${paymentIntent.id}" />
+        
+        <div class="payment-container">
+          <div id="paymongo-elements"></div>
+          <div id="error-message" class="error"></div>
+        </div>
+        
+        <button type="submit" class="submit" id="submit-btn">Pay ₱${totalCost.toFixed(2)}</button>
+      </form>
+    </div>
+
+    <script>
+      // Initialize PayMongo Elements
+      const paymongoClient = Paymongo('${process.env.PAYMONGO_PUBLIC_KEY}');
+      const elements = paymongoClient.elements();
+      
+      // Create payment method input
+      const paymentMethodElement = elements.create('paymentMethod', {
+        layout: 'tabs',
+        paymentMethods: ['gcash', 'grab_pay', 'card']
+      });
+      
+      paymentMethodElement.mount('#paymongo-elements');
+      
+      const form = document.getElementById('payment-form');
+      const submitBtn = document.getElementById('submit-btn');
+      const errorDiv = document.getElementById('error-message');
+      
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Processing...';
+        errorDiv.textContent = '';
+        
+        try {
+          // Create payment method
+          const paymentMethod = await paymongoClient.paymentMethods.create({
+            type: paymentMethodElement.value,
+          });
+          
+          // Attach payment method to payment intent
+          const response = await fetch('${baseUrl}/api/payments/paymongo/confirm', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              booking_id: '${bookingId}',
+              token: '${token}',
+              payment_intent_id: '${paymentIntent.id}',
+              payment_method_id: paymentMethod.id
+            })
+          });
+          
+          const result = await response.json();
+          
+          if (result.success) {
+            window.location.href = result.redirect_url || '${baseUrl}/payment-success?booking_id=${bookingId}';
+          } else {
+            errorDiv.textContent = result.error || 'Payment failed. Please try again.';
+            submitBtn.disabled = false;
+            submitBtn.textContent = 'Pay ₱${totalCost.toFixed(2)}';
+          }
+        } catch (error) {
+          console.error('Payment error:', error);
+          errorDiv.textContent = error.message || 'Payment failed. Please try again.';
+          submitBtn.disabled = false;
+          submitBtn.textContent = 'Pay ₱${totalCost.toFixed(2)}';
+        }
+      });
+    </script>
+  </body>
+</html>
+      `);
+    } catch (error) {
+      console.error('PayMongo payment intent creation error:', error);
+      res.status(500).send('<h2>Unable to initialize payment. Please try again later.</h2><p>Error: ' + error.message + '</p>');
+    }
   } catch (e) {
     console.error('Render payment page error:', e);
     res.status(500).send('<h2>Unable to load payment page.</h2>');
   }
 });
 
-// Confirm payment (guest-facing)
+// Confirm PayMongo payment
+app.post('/api/payments/paymongo/confirm', async (req, res) => {
+  try {
+    const { booking_id, token, payment_intent_id, payment_method_id } = req.body;
+    
+    if (!paymongo) {
+      return res.status(500).json({ error: 'PayMongo not configured' });
+    }
+    
+    // Verify booking
+    const { data: booking } = await supabase
+      .from('bookings')
+      .select('*')
+      .eq('id', booking_id)
+      .single();
+    
+    if (!booking || !verifyPaymentToken(booking_id, booking.guest_email, token)) {
+      return res.status(400).json({ error: 'Invalid or expired payment link' });
+    }
+    
+    // Attach payment method to payment intent
+    const paymentIntent = await paymongo.paymentIntents.attach(payment_intent_id, {
+      payment_method: payment_method_id
+    });
+    
+    // Check payment status
+    if (paymentIntent.status === 'succeeded') {
+      // Payment successful!
+      const totalCost = (booking.entrance_fee || 0) + (booking.cottage_fee || 0) + (booking.extra_guest_charge || 0);
+      
+      // Update booking
+      try {
+        await supabase
+          .from('bookings')
+          .update({
+            payment_status: 'paid',
+            payment_method: paymentIntent.payment_method?.type || 'online',
+            payment_date: new Date().toISOString(),
+            payment_amount: totalCost,
+            status: 'confirmed',
+            updated_at: new Date().toISOString()
+          })
+          .eq('id', booking_id);
+      } catch (dbError) {
+        // Fallback if payment fields don't exist
+        await supabase
+          .from('bookings')
+          .update({
+            status: 'confirmed',
+            updated_at: new Date().toISOString()
+          })
+          .eq('id', booking_id);
+      }
+      
+      // Create payment record (if payments table exists)
+      try {
+        await supabase
+          .from('payments')
+          .insert({
+            booking_id,
+            amount: totalCost,
+            currency: 'PHP',
+            payment_method: paymentIntent.payment_method?.type || 'online',
+            payment_gateway: 'paymongo',
+            transaction_id: paymentIntent.id,
+            gateway_response: paymentIntent,
+            status: 'completed'
+          });
+      } catch (dbError) {
+        // Ignore if payments table doesn't exist
+        console.log('Payments table may not exist yet. Run migration-add-payment-fields.sql');
+      }
+      
+      // Send receipt email
+      await sendEmail({
+        to: booking.guest_email,
+        subject: 'Payment Confirmation - Kina Resort',
+        html: generatePaymentReceiptHTML(booking, totalCost, paymentIntent.payment_method?.type || 'Online Payment')
+      });
+      
+      // Log audit trail
+      await logAudit({
+        userId: null,
+        action: 'booking_payment',
+        details: `Payment confirmed for booking ${booking.id} via PayMongo (${paymentIntent.payment_method?.type || 'online'})`,
+        userRole: 'guest',
+        req
+      });
+      
+      return res.json({
+        success: true,
+        redirect_url: `/payment-success?booking_id=${booking_id}`
+      });
+    } else {
+      return res.status(400).json({ error: 'Payment not completed. Status: ' + paymentIntent.status });
+    }
+  } catch (error) {
+    console.error('PayMongo confirm error:', error);
+    res.status(500).json({ error: 'Payment processing failed: ' + (error.message || 'Unknown error') });
+  }
+});
+
+// Fallback payment confirmation (for demo mode when PayMongo not configured)
 app.post('/api/payments/confirm', async (req, res) => {
   try {
     const { booking_id, token, method } = req.body;
@@ -1309,7 +1893,7 @@ app.post('/api/payments/confirm', async (req, res) => {
       return res.status(400).json({ error: 'Invalid or expired payment link' });
     }
 
-    // Optionally mark as confirmed (no separate payment_status column exists)
+    // Optionally mark as confirmed
     if (booking.status !== 'cancelled' && booking.status !== 'confirmed') {
       await supabase
         .from('bookings')
@@ -1347,7 +1931,7 @@ app.post('/api/payments/confirm', async (req, res) => {
     await logAudit({
       userId: null,
       action: 'booking_payment',
-      details: `Payment confirmed for booking ${booking.id} via ${method}`,
+      details: `Payment confirmed for booking ${booking.id} via ${method} (demo mode)`,
       userRole: 'guest',
       req
     });
@@ -1356,6 +1940,7 @@ app.post('/api/payments/confirm', async (req, res) => {
     res.send(`
       <h2>Thank you! Your payment has been recorded.</h2>
       <p>A confirmation receipt was sent to ${booking.guest_email}.</p>
+      <p><small>Note: This is demo mode. Configure PayMongo for real payments.</small></p>
     `);
   } catch (error) {
     console.error('Confirm payment error:', error);
@@ -1363,13 +1948,233 @@ app.post('/api/payments/confirm', async (req, res) => {
   }
 });
 
+// PayMongo webhook handler (for async payment confirmations)
+app.post('/api/webhooks/paymongo', express.raw({ type: 'application/json' }), async (req, res) => {
+  try {
+    if (!paymongo) {
+      return res.status(500).json({ error: 'PayMongo not configured' });
+    }
+    
+    const signature = req.headers['paymongo-signature'];
+    const webhookSecret = process.env.PAYMONGO_WEBHOOK_SECRET;
+    
+    if (!webhookSecret) {
+      console.warn('PayMongo webhook secret not configured');
+      // Continue without verification in development
+    } else {
+      // Verify webhook signature
+      const isValid = paymongo.webhooks.verify(req.body, signature, webhookSecret);
+      
+      if (!isValid) {
+        return res.status(400).send('Invalid signature');
+      }
+    }
+    
+    const event = JSON.parse(req.body);
+    
+    if (event.type === 'payment_intent.succeeded') {
+      const paymentIntent = event.data;
+      const bookingId = paymentIntent.metadata?.booking_id;
+      
+      if (bookingId) {
+        // Get booking
+        const { data: booking } = await supabase
+          .from('bookings')
+          .select('*')
+          .eq('id', bookingId)
+          .single();
+        
+        if (booking) {
+          const totalCost = (booking.entrance_fee || 0) + (booking.cottage_fee || 0) + (booking.extra_guest_charge || 0);
+          
+          // Update booking payment status
+          try {
+            await supabase
+              .from('bookings')
+              .update({
+                payment_status: 'paid',
+                payment_date: new Date().toISOString(),
+                status: 'confirmed',
+                updated_at: new Date().toISOString()
+              })
+              .eq('id', bookingId);
+          } catch (dbError) {
+            // Fallback if payment fields don't exist
+            await supabase
+              .from('bookings')
+              .update({
+                status: 'confirmed',
+                updated_at: new Date().toISOString()
+              })
+              .eq('id', bookingId);
+          }
+          
+          // Create payment record
+          try {
+            await supabase
+              .from('payments')
+              .insert({
+                booking_id: bookingId,
+                amount: totalCost,
+                currency: 'PHP',
+                payment_gateway: 'paymongo',
+                transaction_id: paymentIntent.id,
+                gateway_response: paymentIntent,
+                status: 'completed'
+              });
+          } catch (dbError) {
+            console.log('Payments table may not exist yet');
+          }
+          
+          // Send receipt
+          await sendEmail({
+            to: booking.guest_email,
+            subject: 'Payment Confirmation - Kina Resort',
+            html: generatePaymentReceiptHTML(booking, totalCost, 'Online Payment')
+          });
+        }
+      }
+    }
+    
+    res.json({ received: true });
+  } catch (error) {
+    console.error('Webhook error:', error);
+    res.status(500).json({ error: 'Webhook processing failed' });
+  }
+});
+
+// Payment success page
+app.get('/payment-success', async (req, res) => {
+  const bookingId = req.query.booking_id;
+  
+  if (bookingId) {
+    const { data: booking } = await supabase
+      .from('bookings')
+      .select('*')
+      .eq('id', bookingId)
+      .single();
+    
+    if (booking) {
+      return res.send(`
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 50px auto; padding: 20px; text-align: center;">
+          <h2 style="color: #27ae60; font-size: 32px;">✅ Payment Successful!</h2>
+          <p style="font-size: 18px; margin: 20px 0;">Your payment has been processed successfully.</p>
+          <p>A confirmation receipt has been sent to <strong>${booking.guest_email}</strong></p>
+          <p style="margin-top: 30px;"><strong>Booking ID:</strong> ${bookingId}</p>
+          <div style="margin-top: 40px; padding: 20px; background: #f5f7fb; border-radius: 8px;">
+            <p><strong>Check-in:</strong> ${new Date(booking.check_in).toLocaleDateString()}</p>
+            <p><strong>Check-out:</strong> ${new Date(booking.check_out).toLocaleDateString()}</p>
+          </div>
+        </div>
+      `);
+    }
+  }
+  
+  res.send('<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 50px auto; padding: 20px; text-align: center;"><h2>Payment Successful!</h2><p>Thank you for your payment.</p></div>');
+});
+
+// Helper function to generate payment receipt HTML
+function generatePaymentReceiptHTML(booking, amount, paymentMethod) {
+  return `
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <style>
+        body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
+        .container { max-width: 600px; margin: 0 auto; padding: 20px; }
+        .header { background: linear-gradient(135deg, #27ae60 0%, #2ecc71 100%); color: white; padding: 30px; text-align: center; border-radius: 8px 8px 0 0; }
+        .content { background: #f9fafb; padding: 30px; border-radius: 0 0 8px 8px; }
+        .details-box { background: white; padding: 20px; border-radius: 8px; margin: 20px 0; }
+        .detail-row { display: flex; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid #eee; }
+        .detail-row:last-child { border-bottom: none; }
+        .total-box { background: #27ae60; color: white; padding: 20px; border-radius: 8px; margin-top: 20px; text-align: center; }
+      </style>
+    </head>
+    <body>
+      <div class="container">
+        <div class="header">
+          <h1>✅ Payment Confirmed</h1>
+          <p>Kina Resort</p>
+        </div>
+        <div class="content">
+          <p>Dear ${booking.guest_name},</p>
+          <p>Your payment has been successfully processed.</p>
+          
+          <div class="details-box">
+            <h2>Payment Details</h2>
+            <div class="detail-row">
+              <span>Payment Method:</span>
+              <span><strong>${paymentMethod.toUpperCase()}</strong></span>
+            </div>
+            <div class="detail-row">
+              <span>Booking ID:</span>
+              <span>${booking.id}</span>
+            </div>
+            <div class="detail-row">
+              <span>Transaction Date:</span>
+              <span>${new Date().toLocaleString()}</span>
+            </div>
+          </div>
+          
+          <div class="details-box">
+            <h2>Booking Details</h2>
+            <div class="detail-row">
+              <span>Check-in:</span>
+              <span>${new Date(booking.check_in).toLocaleDateString()}</span>
+            </div>
+            <div class="detail-row">
+              <span>Check-out:</span>
+              <span>${new Date(booking.check_out).toLocaleDateString()}</span>
+            </div>
+            <div class="detail-row">
+              <span>Room Type:</span>
+              <span>${booking.room_type}</span>
+            </div>
+            ${booking.booking_time ? `
+            <div class="detail-row">
+              <span>Booking Time:</span>
+              <span>${booking.booking_time}</span>
+            </div>
+            ` : ''}
+          </div>
+          
+          <div class="total-box">
+            <h3>Amount Paid</h3>
+            <p style="font-size: 32px; font-weight: 700; margin: 0;">₱${amount.toFixed(2)}</p>
+          </div>
+          
+          <p style="margin-top: 20px;">Thank you for choosing Kina Resort!</p>
+        </div>
+      </div>
+    </body>
+    </html>
+  `;
+}
+
 // Serve frontend
 app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, 'public/index.html'));
 });
 
+// Test Supabase connection on startup
+async function testSupabaseConnection() {
+  try {
+    console.log('Testing Supabase connection...');
+    const { data, error } = await supabase.from('users').select('count').limit(1);
+    if (error) {
+      console.error('❌ Supabase connection FAILED:', error.message);
+      console.error('   Please check your SUPABASE_URL and SUPABASE_KEY in .env');
+    } else {
+      console.log('✅ Supabase connection successful');
+    }
+  } catch (err) {
+    console.error('❌ Supabase connection error:', err.message);
+  }
+}
+
 // Start server
-app.listen(PORT, () => {
+app.listen(PORT, async () => {
   console.log(`Server running on http://localhost:${PORT}`);
   console.log(`Access the application at: http://localhost:${PORT}`);
+  await testSupabaseConnection();
 });

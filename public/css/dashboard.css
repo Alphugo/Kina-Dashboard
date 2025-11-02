@@ -43,6 +43,28 @@ body {
     gap: 15px;
 }
 
+.user-profile {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+
+.profile-icon {
+    width: 20px;
+    height: 20px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: all 0.3s;
+}
+
+
+.profile-icon svg {
+    width: 24px;
+    height: 24px;
+    stroke: white;
+}
+
 .user-info {
     font-size: 14px;
     opacity: 0.9;
